@@ -150,9 +150,13 @@ def signal_card(trade: dict, signal: dict | None = None) -> str:
     r2 = abs(t2 - entry) / risk_dist
     source = (signal or {}).get("source") or ("shadow_book" if str(trade["id"]).startswith("shadowbook:") else None)
     setup = trade.get("setup_text") or (signal or {}).get("setup_text") or setup_label((signal or {}).get("setup", trade.get("setup")))
+    if source is None and str(trade["id"]).startswith("scanner:"):
+        source = "scanner"
     origin = (
         f"Apex Kapital Shadow Book · {trade.get('source_id') or (signal or {}).get('source_id')} · {trade.get('layer') or (signal or {}).get('layer', 'BOOK')}"
         if source == "shadow_book"
+        else f"Apex Opportunity Scanner · {trade.get('source_id') or (signal or {}).get('source_id')}"
+        if source == "scanner"
         else "Apex signal engine"
     )
     lev_note = f" (capped by {h(trade['leverage_note'])})" if trade.get("leverage_note") else ""
@@ -502,6 +506,8 @@ class DeskPanel:
         return snap, [f"<i>Updated {clock_time(snap.get('at'))}{stale}</i>"]
 
     def _source_label(self, s) -> str:
+        if s["book"] == "scanner":
+            return "Opportunity Scanner · A/A+ in zone with a 4H entry signal"
         if s["book"] == "shadow_book":
             return f"Shadow Book · {LAYERS[s['layer']]}"
         return BOOKS[s["book"]]
@@ -509,6 +515,17 @@ class DeskPanel:
     def _source_line(self, s) -> str:
         if not self.desk:
             return ""
+        if s["book"] == "scanner":
+            scan = getattr(self.desk, "scanner", None)
+            if scan is None:
+                return "❌ Opportunity Scanner not running"
+            last = scan.last_scan or {}
+            if scan.ok:
+                return (
+                    f"✅ scanned {clock_time(last.get('at'))} · {last.get('liquid', 0)} liquid markets · "
+                    f"{last.get('setups', 0)} setups · {last.get('near', 0)} near their zone"
+                )
+            return f"⏳ Opportunity Scanner: {h(scan.error or 'starting')}"
         if s["book"] != "shadow_book":
             return "✅ engine connected"
         source = self.desk.source
@@ -642,7 +659,11 @@ class DeskPanel:
         desk = self.desk
         hl_ok = bool(desk and desk.configured)
         live = hl_ok and self._snap().get("status") == "live"
-        if s["book"] == "shadow_book":
+        if s["book"] == "scanner":
+            scan = getattr(desk, "scanner", None) if desk else None
+            src_ok = bool(scan and scan.ok)
+            src_line = "✅ Opportunity Scanner running" if src_ok else "⏳ Opportunity Scanner: first scan in progress"
+        elif s["book"] == "shadow_book":
             source = desk.source if desk else None
             src_ok = bool(source and source.configured and source.ok)
             src_line = (
@@ -768,6 +789,11 @@ class DeskPanel:
                 lines.append(f"⚠️ {h(kind)} link failing ({h(error)}); using the other link")
             lines.append(self._rules_line(s))
             lines.append("New signals arrive with each Shadow Desk shift (3× a day).")
+        elif s["book"] == "scanner":
+            lines.append(
+                "Scans every Hyperliquid market 1 minute after each 4H close (00, 04, 08, 12, 16, 20 UTC). "
+                "A trade needs grade A/A+, price in the zone, a 4H entry signal and R:R ≥ 1.5 to T1 (2.5 blended)."
+            )
         trades = desk["trades"].values()
         counts = {}
         for t in trades:
@@ -797,10 +823,25 @@ class DeskPanel:
             for v in ("signal", "book", "all")
         ]
         keyboard = [layer_row] if s["book"] == "shadow_book" else []
-        if self.engine:
-            keyboard.append([_button("🎯 Change source", "d:flt")])
+        keyboard.append([_button("🎯 Change source", "d:flt")])
         keyboard.append(_nav("d:sig"))
-        if s["book"] != "shadow_book":
+        if s["book"] == "scanner":
+            scan = getattr(self.desk, "scanner", None) if self.desk else None
+            if scan is None:
+                return "\n".join(lines + ["", "Opportunity Scanner not running."]), {"inline_keyboard": keyboard}
+            lines += [self._source_line(s), ""]
+            near = list(scan.watch or [])[:8]
+            if near:
+                lines.append("<b>Near their zone now</b>")
+                for r in near:
+                    flag = "🔥 signal" if r.get("signal") else ("in zone" if r.get("zone") == "in" else "through zone" if r.get("zone") == "through" else f"{r.get('dist_pct')}% away")
+                    lines.append(
+                        f"{'🟢' if r['side'] == 'BUY' else '🔴'} {h(r['coin'])} {r['side']} · {h(r['grade'])} {r['score']:g} · {h(flag)}"
+                        + (" · 4H signal" if r.get("trigger") == "entry" else "")
+                    )
+                lines.append("")
+            rows = sorted(scan.signals.values(), key=lambda x: x.get("created_at", 0), reverse=True)[:10]
+        elif s["book"] != "shadow_book":
             engine = [
                 t for t in state.get("trades", {}).values()
                 if t.get("arm") == s["book"] and t.get("status") in ("PENDING", "OPEN")
@@ -819,7 +860,11 @@ class DeskPanel:
                 reverse=True,
             )[:10]
         if not rows:
-            lines.append("No active signals right now. New ones arrive with each Shadow Desk shift.")
+            lines.append(
+                "No trade signals yet. The scanner checks again after the next 4H close."
+                if s["book"] == "scanner"
+                else "No active signals right now. New ones arrive with each Shadow Desk shift."
+            )
         for sig in rows:
             mine = trades.get(sig["id"])
             if mine is None:
@@ -1009,6 +1054,8 @@ class DeskPanel:
             f"Direction: <b>{self._direction_text(s)}</b>",
             f"Signal source: <b>{h(BOOKS[s['book']])}</b>"
             + (f" · {LAYERS[s['layer']]}" if s["book"] == "shadow_book" else ""),
+            "Opportunity Scanner = A/A+ setups across every Hyperliquid market, taken when price is in the zone "
+            "and the 4H candle gives the entry signal. Shadow Book = the Claude Shadow Desk's sheet.",
             "Blocked: " + (h(", ".join(s["blocked"])) if s["blocked"] else "none"),
             "",
             "SIGNAL layer = every setup the Shadow Desk believes in (the profitable record). "
@@ -1028,10 +1075,15 @@ class DeskPanel:
             for v in ("signal", "book", "all")
         ]
         keyboard = [dirs, layers]
+        keyboard.append(
+            [
+                _button(_check(s["book"] == "scanner", "Opportunity Scanner"), "d:book:o"),
+                _button(_check(s["book"] == "shadow_book", "Shadow Book"), "d:book:s"),
+            ]
+        )
         if self.engine:
             keyboard.append(
                 [
-                    _button(_check(s["book"] == "shadow_book", "Shadow Book"), "d:book:s"),
                     _button(_check(s["book"] == "baseline_shadow", "Engine rules"), "d:book:b"),
                     _button(_check(s["book"] == "ai_shadow", "Engine AI"), "d:book:a"),
                 ]
@@ -1190,8 +1242,8 @@ class DeskPanel:
         if action == "dir" and arg in ("both", "long", "short"):
             await self._change(lambda s: s.update(direction=arg), f"direction={arg}")
             return await self.filters()
-        if action == "book" and arg in ("a", "b", "s"):
-            book = {"a": "ai_shadow", "b": "baseline_shadow", "s": "shadow_book"}[arg]
+        if action == "book" and arg in ("a", "b", "s", "o"):
+            book = {"a": "ai_shadow", "b": "baseline_shadow", "s": "shadow_book", "o": "scanner"}[arg]
             await self._change(lambda s: s.update(book=book), f"book={book}")
             return await self.filters()
         if action == "lay" and arg in ("signal", "book", "all"):

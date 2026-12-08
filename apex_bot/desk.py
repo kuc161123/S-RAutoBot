@@ -69,6 +69,7 @@ DEFAULT_SETTINGS = {
     "fee_rate": 0.00045,
     "version": 2,  # 2 = max_leverage default moved from 10x to Auto
 }
+DESK_ONLY_BOOKS = ("shadow_book", "scanner")  # sources that need no Railway engine
 AUTO_LEVERAGE = 50
 
 LIMITS = {
@@ -81,6 +82,7 @@ LIMITS = {
 
 BOOKS = {
     "shadow_book": "Apex Kapital Shadow Book",
+    "scanner": "Apex Opportunity Scanner",
     "baseline_shadow": "Railway engine · rules book",
     "ai_shadow": "Railway engine · AI book",
 }
@@ -438,12 +440,14 @@ class Desk:
         network: str = "mainnet",
         clock=time.time,
         source=None,
+        scanner=None,
         engine_books: bool = True,
         announce: bool = True,
     ):
         self.store = store
         self.client = client
         self.source = source
+        self.scanner = scanner  # ScannerSource: the Railway-run Opportunity Scanner
         self.network = network
         self.clock = clock
         # False = desk-only deployment: the Railway engine is off, so the only
@@ -477,7 +481,9 @@ class Desk:
     # ------------------------------------------------------------------ helpers
     def effective(self, raw) -> dict:
         settings = normalize_settings(raw)
-        if not self.engine_books:
+        if not self.engine_books and settings["book"] not in DESK_ONLY_BOOKS:
+            settings["book"] = "shadow_book"
+        if settings["book"] == "scanner" and self.scanner is None:
             settings["book"] = "shadow_book"
         return settings
 
@@ -555,6 +561,8 @@ class Desk:
             if self.source is not None and settings["book"] == "shadow_book":
                 await self.source.refresh()
                 await self._watch_rules(desk, settings)
+            if self.scanner is not None and settings["book"] == "scanner":
+                await self.scanner.refresh()
             self.snapshot = {
                 "status": "live",
                 "at": self.clock(),
@@ -622,6 +630,14 @@ class Desk:
         await self.store.update(write)
 
     def source_status(self, settings=None) -> str:
+        if settings and settings.get("book") == "scanner":
+            scan = self.scanner
+            if scan is None:
+                return "Opportunity Scanner not running"
+            if scan.ok:
+                last = scan.last_scan or {}
+                return f"Opportunity Scanner OK ({last.get('liquid', 0)} liquid markets, {last.get('setups', 0)} setups)"
+            return f"Opportunity Scanner: {scan.error or 'starting'}"
         if settings and settings.get("book") != "shadow_book":
             return "engine connected"
         if self.source is None or not self.source.configured:
@@ -631,6 +647,10 @@ class Desk:
         return f"Shadow Book unavailable: {self.source.error or 'waiting for first read'}"
 
     def _shadow(self, state, shadow_id) -> dict:
+        if str(shadow_id).startswith("scanner:"):
+            # Scanner trades are managed by the exchange orders alone (stop, target 1
+            # with stop to entry, target 2): the scanner never closes or moves them.
+            return {}
         if str(shadow_id).startswith("shadowbook:"):
             if self.source is None or not self.source.ok:
                 return {}
@@ -722,6 +742,19 @@ class Desk:
         now = self.clock()
         desk = desk_state(state)
         out = []
+        if settings["book"] == "scanner":
+            scan = self.scanner
+            if scan is None:
+                return []
+            for signal in scan.signals.values():
+                if (
+                    signal["status"] == "PENDING"
+                    and signal["id"] not in desk["trades"]
+                    and signal["expires_at"] > now + 60
+                ):
+                    out.append(signal)
+            out.sort(key=lambda t: (-(t.get("score") or 0), t.get("created_at", 0)))
+            return out
         if settings["book"] == "shadow_book":
             if self.source is None or not self.source.ok:
                 return []

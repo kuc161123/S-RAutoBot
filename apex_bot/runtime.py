@@ -23,6 +23,7 @@ from .engine import analyze
 from .evidence import review_context, context_fingerprint, candidate_fingerprint
 from .execution import ExecutionManager, number, client_id
 from .hl_client import HLError, HyperliquidClient
+from .scanner import ScannerSource
 from .shadow_book import ShadowBookSource
 from .models import Opportunity
 from .notifications import opportunity_alert, review_alert, sanitize_text, shadow_alert
@@ -222,10 +223,16 @@ class Runtime:
             setting == "on" or (setting == "auto" and hl_client is not None)
         )
         self.ready_loop = "desk" if self.desk_only else "scan"
+        scanner = (
+            ScannerSource(session, api_url=getattr(config, "hl_api_url", "https://api.hyperliquid.xyz"))
+            if hl_client is not None and getattr(config, "scanner_enabled", True)
+            else None
+        )
         self.desk = Desk(
             store,
             hl_client,
             source=source,
+            scanner=scanner,
             engine_books=not self.desk_only,
             announce=not self.desk_only,
         )
